@@ -70,8 +70,12 @@ and `scripts/sc issue remove-label <number> --id <label-id>` to detach one
 label ID from an issue. Both commands resolve the complete label set in the
 same repository for reads and writes. Name-based native mutations require a
 unique exact name for the selected ID, and success is reported only after a
-follow-up read verifies the requested state. Name-based `issue edit` label
-mutations fail before writing when a name is ambiguous.
+follow-up read verifies the requested state. Issue creation and label-changing
+edits preflight every name against labels assignable to issues, including
+Forgejo organization labels. Missing or duplicate names fail before mutation;
+create and edit success requires structured read-back of the requested label
+state. Issue edit URLs come from the structured issue read, with `null` returned
+when the read cannot verify a canonical URL for that issue.
 
 Use `scripts/sc pr ready <number>` to promote a draft pull request. The
 provider-neutral operation maps to `gh pr ready <number>` on GitHub and

@@ -477,6 +477,7 @@ test("returns null visibility when Forgejo does not report it", async (t) => {
 if [ "$1" = "logins" ]; then
   printf '%s\\n' '[{"url":"https://forge.example"}]'
 elif [ "$1 $2" = "repos list" ]; then
+  printf '%s\\n' "$*" >> "$SC_TEST_CALLS"
   printf '%s' "$SC_TEST_LIST"
 elif [ "$1 $2" = "repos search" ]; then
   printf '%s' '[]'
@@ -506,6 +507,7 @@ test("classifies Forgejo visibility from explicit tea search filters and preserv
 if [ "$1" = "logins" ]; then
   printf '%s\\n' '[{"url":"https://forge.example"}]'
 elif [ "$1 $2" = "repos list" ]; then
+  printf '%s\\n' "$*" >> "$SC_TEST_CALLS"
   printf '%s' "$SC_TEST_LIST"
 elif [ "$1 $2" = "repos search" ]; then
   case "$*" in
@@ -518,6 +520,7 @@ else
 fi`,
     });
     const result = invoke(directory, ["repo", "view"], {
+      SC_TEST_CALLS: path.join(directory, "repo-calls.txt"),
       SC_TEST_LIST: '[{"owner":"owner","name":"project","description":"Example","url":"https://forge.example/owner/project","type":"source","default_branch":"trunk"}]',
       SC_TEST_PRIVATE: visibility === "private" ? '[{"owner":"owner","name":"project"}]' : "[]",
       SC_TEST_PUBLIC: visibility === "public" ? '[{"owner":"owner","name":"project"}]' : "[]",
@@ -525,6 +528,7 @@ fi`,
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).item.visibility, visibility);
     assert.equal(JSON.parse(result.stdout).item.defaultBranch, "trunk");
+    assert.match(await readFile(path.join(directory, "repo-calls.txt"), "utf8"), /--fields .*default_branch/);
   }
 });
 
@@ -925,7 +929,7 @@ if [ "$1" = "logins" ]; then
 elif [ "$1 $2" = "issues create" ]; then
   printf '%s' "$SC_TEST_CREATE_OUTPUT"
 elif [ "$1 $2" = "issues 73" ]; then
-  printf '%s\\n' '[{"index":73,"title":"Build contextual desktop chat","url":"https://forge.example/owner/project/issues/73"}]'
+  printf '%s\\n' '[{"index":73,"title":"Build contextual desktop chat","url":"https://forge.example/owner/project/issues/73","labels":[]}]'
 else exit 99; fi`,
   });
   const bodyFile = path.join(directory, "body.md");
@@ -1020,7 +1024,7 @@ else exit 99; fi`,
 test("edits a GitHub issue body from a file", async (t) => {
   const directory = await fixture(t, {
     git: 'printf "%s\\n" "git@github.com:owner/project.git"',
-    gh: 'test "$1 $2 $3 $4" = "issue edit 7 --body-file" && test -f "$5" && printf "https://github.com/owner/project/issues/7\\n"',
+    gh: `if [ "$1 $2" = "issue edit" ]; then test -f "$5" && printf '%s\\n' 'https://wrong.example/elsewhere/issues/99'; elif [ "$1 $2" = "issue view" ]; then printf '%s\\n' '{"number":7,"url":"https://github.com/owner/project/issues/7","labels":[]}'; else exit 99; fi`,
   });
   const bodyFile = path.join(directory, "body.md");
   await writeFile(bodyFile, "Updated body");
@@ -1039,6 +1043,7 @@ test("edits GitHub labels singly and repeatedly", async (t) => {
     git: 'printf "%s\\n" "git@github.com:owner/project.git"',
     gh: `
 if [ "$1 $2" = "label list" ]; then printf '%s\\n' '[{"id":"LA_ready","name":"ready"},{"id":"LA_progress","name":"in-progress"},{"id":"LA_blocked","name":"blocked"}]';
+elif [ "$1 $2" = "issue view" ]; then if [ -f "${callsFile}" ]; then printf '%s\\n' '{"number":7,"url":"https://github.com/owner/project/issues/7","labels":[{"id":"LA_ready","name":"ready"},{"id":"LA_progress","name":"in-progress"}]}'; else printf '%s\\n' '{"number":7,"url":"https://github.com/owner/project/issues/7","labels":[]}'; fi
 elif [ "$*" = "issue edit 7 --add-label ready --add-label in-progress --remove-label blocked --repo owner/project" ]; then
   touch "${callsFile}"
   printf '%s\\n' 'https://github.com/owner/project/issues/7'
@@ -1057,6 +1062,7 @@ test("edits a Forgejo issue body from a file", async (t) => {
     git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
     tea: `
 if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]';
+elif [ "$1 $2" = "issues 9" ]; then printf '%s\\n' '[{"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[]}]';
 elif [ "$1 $2 $3" = "issues edit 9" ] && [ "$4" = "--description" ] && [ "$5" = "Updated body" ]; then printf '%s\\n' 'https://forge.example/owner/project/issues/9';
 else exit 99; fi`,
   });
@@ -1071,21 +1077,156 @@ else exit 99; fi`,
 });
 
 test("edits Forgejo labels singly and repeatedly", async (t) => {
+  const callsFile = path.join(tmpdir(), `source-control-tea-edit-labels-${process.pid}`);
+  t.after(() => rm(callsFile, { force: true }));
   const directory = await fixture(t, {
     git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
     tea: `
 if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]';
 elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"ready"},{"id":18,"name":"in-progress"},{"id":19,"name":"blocked"}]';
-elif [ "$*" = "issues edit 9 --add-labels ready,in-progress --remove-labels blocked --repo owner/project" ]; then
+elif [ "$1" = "api" ]; then printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' '[{"id":20,"name":"org-policy"}]';
+elif [ "$1 $2" = "issues 9" ]; then if [ -f "${callsFile}" ]; then printf '%s\\n' '[{"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[{"id":17,"name":"ready"},{"id":18,"name":"in-progress"},{"id":20,"name":"org-policy"}]}]'; else printf '%s\\n' '[{"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[]}]'; fi
+elif [ "$*" = "issues edit 9 --add-labels ready,in-progress,org-policy --remove-labels blocked --repo owner/project" ]; then
+  touch "${callsFile}"
   printf '%s\\n' 'https://forge.example/owner/project/issues/9'
 else exit 99; fi`,
   });
-  const result = invoke(directory, ["issue", "edit", "9", "--add-label", "ready", "--add-label", "in-progress", "--remove-label", "blocked"]);
+  const result = invoke(directory, ["issue", "edit", "9", "--add-label", "ready", "--add-label", "in-progress", "--add-label", "org-policy", "--remove-label", "blocked"]);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {
     provider: "forgejo", operation: "issue.edit", repository: "owner/project", number: 9,
     success: true, url: "https://forge.example/owner/project/issues/9",
   });
+});
+
+test("rejects unavailable labels before issue create or combined body and label edits", async (t) => {
+  for (const provider of ["github", "forgejo"]) {
+    const writes = path.join(tmpdir(), `source-control-${provider}-unknown-label-${process.pid}`);
+    t.after(() => rm(writes, { force: true }));
+    const directory = await fixture(t, provider === "github" ? {
+      git: 'printf "%s\\n" "git@github.com:owner/project.git"',
+      gh: `if [ "$1 $2" = "label list" ]; then printf '%s\\n' '[{"id":"LA_known","name":"known"}]'; elif [ "$1 $2" = "issue create" ] || [ "$1 $2" = "issue edit" ]; then touch "${writes}"; exit 90; else exit 99; fi`,
+    } : {
+      git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"known"}]'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 404 Not Found\\n' >&2; exit 0; elif [ "$1 $2" = "issues create" ] || [ "$1 $2" = "issues edit" ]; then touch "${writes}"; exit 90; else exit 99; fi`,
+    });
+    const bodyFile = path.join(directory, "body.md");
+    await writeFile(bodyFile, "Body update");
+    const create = invoke(directory, ["issue", "create", "--title", "Example", "--body-file", bodyFile, "--label", "known", "--label", "missing"]);
+    assert.equal(create.status, 5, `${provider}: ${create.stderr}`);
+    assert.match(create.stderr, /label "missing" is not available/);
+    const edit = invoke(directory, ["issue", "edit", provider === "github" ? "7" : "9", "--body-file", bodyFile, "--add-label", "known", "--add-label", "missing"]);
+    assert.equal(edit.status, 5, `${provider}: ${edit.stderr}`);
+    assert.match(edit.stderr, /label "missing" is not available/);
+    await assert.rejects(readFile(writes));
+  }
+});
+
+test("verifies requested labels after issue creation for both providers", async (t) => {
+  for (const provider of ["github", "forgejo"]) {
+    const directory = await fixture(t, provider === "github" ? {
+      git: 'printf "%s\\n" "git@github.com:owner/project.git"',
+      gh: `if [ "$1 $2" = "label list" ]; then printf '%s\\n' '[{"id":"LA_known","name":"known"}]'; elif [ "$1 $2" = "issue create" ]; then printf '%s\\n' 'https://github.com/owner/project/issues/23'; elif [ "$1 $2" = "issue view" ]; then printf '%s\\n' '{"number":23,"url":"https://github.com/owner/project/issues/23","labels":[{"id":"LA_known","name":"known"}]}'; else exit 99; fi`,
+    } : {
+      git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"known"}]'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' '[{"id":18,"name":"known-org"}]'; elif [ "$1 $2" = "issues create" ]; then printf '%s\\n' 'https://forge.example/owner/project/issues/23'; elif [ "$1 $2" = "issues 23" ]; then printf '%s\\n' '[{"index":23,"title":"Example","url":"https://forge.example/owner/project/issues/23","labels":[{"id":18,"name":"known-org"}]}]'; else exit 99; fi`,
+    });
+    const bodyFile = path.join(directory, "body.md");
+    await writeFile(bodyFile, "Body");
+    const labelName = provider === "forgejo" ? "known-org" : "known";
+    const result = invoke(directory, ["issue", "create", "--title", "Example", "--body-file", bodyFile, "--label", labelName]);
+    assert.equal(result.status, 0, `${provider}: ${result.stderr}`);
+    assert.equal(JSON.parse(result.stdout).number, 23);
+    assert.equal(JSON.parse(result.stdout).url, `https://${provider === "github" ? "github.com" : "forge.example"}/owner/project/issues/23`);
+  }
+});
+
+test("fails closed on ambiguous or malformed Forgejo organization label inventory", async (t) => {
+  const cases = [
+    ["duplicate-name", "HTTP/1.1 200 OK", '[{"id":18,"name":"same"}]', 2, /ambiguous/],
+    ["malformed-label", "HTTP/1.1 200 OK", '[{"name":"org-label"}]', 8, /label 1 is malformed/],
+    ["missing-status", "", '[{"id":18,"name":"org-label"}]', 8, /did not report an HTTP status/],
+    ["server-error", "HTTP/1.1 500 Internal Server Error", '{"message":"failed"}', 7, /HTTP 500/],
+  ];
+  for (const [name, apiStatus, apiBody, expectedStatus, expectedError] of cases) {
+    const writes = path.join(tmpdir(), `source-control-forgejo-org-inventory-${name}-${process.pid}`);
+    t.after(() => rm(writes, { force: true }));
+    const directory = await fixture(t, {
+      git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"same"}]'; elif [ "$1" = "api" ]; then if [ -n "$SC_TEST_ORG_STATUS" ]; then printf '%s\\n' "$SC_TEST_ORG_STATUS" >&2; fi; printf '%s\\n' "$SC_TEST_ORG_BODY"; elif [ "$1 $2" = "issues edit" ]; then touch "${writes}"; else exit 99; fi`,
+    });
+    const result = invoke(directory, ["issue", "edit", "9", "--add-label", name === "duplicate-name" ? "same" : "org-label"], {
+      SC_TEST_ORG_STATUS: apiStatus,
+      SC_TEST_ORG_BODY: apiBody,
+    });
+    assert.equal(result.status, expectedStatus, `${name}: ${result.stderr}`);
+    assert.match(result.stderr, expectedError, name);
+    await assert.rejects(readFile(writes));
+  }
+});
+
+test("follows Forgejo organization-label pagination before resolving names", async (t) => {
+  const directory = await fixture(t, {
+    git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+    tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[]'; elif [ "$1" = "api" ]; then case "$5" in *page=1) printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' "$SC_TEST_PAGE_ONE" ;; *page=2) printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' '[{"id":9999,"name":"org-only"}]' ;; *) exit 99 ;; esac; elif [ "$1 $2" = "issues create" ]; then printf '%s\\n' 'https://forge.example/owner/project/issues/23'; elif [ "$1 $2" = "issues 23" ]; then printf '%s\\n' '[{"index":23,"title":"Example","url":"https://forge.example/owner/project/issues/23","labels":[{"id":9999,"name":"org-only"}]}]'; else exit 99; fi`,
+  });
+  const bodyFile = path.join(directory, "body.md");
+  await writeFile(bodyFile, "Body");
+  const pageOne = JSON.stringify(Array.from({ length: 100 }, (_, index) => ({ id: index + 100, name: `label-${index}` })));
+  const result = invoke(directory, ["issue", "create", "--title", "Example", "--body-file", bodyFile, "--label", "org-only"], {
+    SC_TEST_PAGE_ONE: pageOne,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).number, 23);
+});
+
+test("reports a failed label read-back after issue edit without claiming success", async (t) => {
+  for (const provider of ["github", "forgejo"]) {
+    const changed = path.join(tmpdir(), `source-control-${provider}-edit-label-state-${process.pid}`);
+    t.after(() => rm(changed, { force: true }));
+    const directory = await fixture(t, provider === "github" ? {
+      git: 'printf "%s\\n" "git@github.com:owner/project.git"',
+      gh: `if [ "$1 $2" = "label list" ]; then printf '%s\\n' '[{"id":"LA_known","name":"known"}]'; elif [ "$1 $2" = "issue view" ]; then printf '%s\\n' '{"number":7,"url":"https://github.com/owner/project/issues/7","labels":[]}'; elif [ "$1 $2" = "issue edit" ]; then touch "${changed}"; else exit 99; fi`,
+    } : {
+      git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"known"}]'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 404 Not Found\\n' >&2; elif [ "$1 $2" = "issues 9" ]; then printf '%s\\n' '[{"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[]}]'; elif [ "$1 $2" = "issues edit" ]; then touch "${changed}"; else exit 99; fi`,
+    });
+    const result = invoke(directory, ["issue", "edit", provider === "github" ? "7" : "9", "--add-label", "known"]);
+    assert.equal(result.status, 8, `${provider}: ${result.stderr}`);
+    assert.match(result.stderr, /mutation may already have occurred/);
+    assert.equal(result.stdout, "");
+    await readFile(changed);
+  }
+});
+
+test("does not report issue creation success when requested labels are missing after read-back", async (t) => {
+  for (const provider of ["github", "forgejo"]) {
+    const directory = await fixture(t, provider === "github" ? {
+      git: 'printf "%s\\n" "git@github.com:owner/project.git"',
+      gh: `if [ "$1 $2" = "label list" ]; then printf '%s\\n' '[{"id":"LA_known","name":"known"}]'; elif [ "$1 $2" = "issue create" ]; then printf '%s\\n' 'https://github.com/owner/project/issues/23'; elif [ "$1 $2" = "issue view" ]; then printf '%s\\n' '{"number":23,"url":"https://github.com/owner/project/issues/23","labels":[]}'; else exit 99; fi`,
+    } : {
+      git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"known"}]'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 404 Not Found\\n' >&2; elif [ "$1 $2" = "issues create" ]; then printf '%s\\n' 'https://forge.example/owner/project/issues/23'; elif [ "$1 $2" = "issues 23" ]; then printf '%s\\n' '[{"index":23,"title":"Example","url":"https://forge.example/owner/project/issues/23","labels":[]}]'; else exit 99; fi`,
+    });
+    const bodyFile = path.join(directory, "body.md");
+    await writeFile(bodyFile, "Body");
+    const result = invoke(directory, ["issue", "create", "--title", "Example", "--body-file", bodyFile, "--label", "known"]);
+    assert.equal(result.status, 8, `${provider}: ${result.stderr}`);
+    assert.match(result.stderr, /could not verify .* issue creation labels/);
+    assert.equal(result.stdout, "");
+  }
+});
+
+test("returns a null issue edit URL when structured read-back is not canonical", async (t) => {
+  const directory = await fixture(t, {
+    git: 'printf "%s\\n" "git@github.com:owner/project.git"',
+    gh: `if [ "$1 $2" = "issue edit" ]; then printf '%s\\n' 'https://github.com/owner/project/issues/7'; elif [ "$1 $2" = "issue view" ]; then printf '%s\\n' '{"number":7,"url":"https://elsewhere.example/owner/project/issues/7","labels":[]}'; else exit 99; fi`,
+  });
+  const bodyFile = path.join(directory, "body.md");
+  await writeFile(bodyFile, "Body");
+  const result = invoke(directory, ["issue", "edit", "7", "--body-file", bodyFile]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).url, null);
 });
 
 test("deletes a GitHub label by exact ID and verifies it in the same repository", async (t) => {
@@ -1139,7 +1280,7 @@ else exit 99; fi`,
     provider: "github", repository: "owner/project", operation: "issue.remove-label", issue_number: 7, label_id: "LA_target", success: true,
   });
   const native = await readFile(calls, "utf8");
-  assert.match(native, /issue view 7 --json number,labels --repo owner\/project/);
+  assert.match(native, /issue view 7 --json number,url,labels --repo owner\/project/);
   assert.match(native, /issue edit 7 --remove-label target --repo owner\/project/);
 });
 
@@ -1195,7 +1336,7 @@ else exit 99; fi`,
     provider: "forgejo", repository: "owner/project", operation: "issue.remove-label", issue_number: 9, label_id: "17", success: true,
   });
   const native = await readFile(calls, "utf8");
-  assert.match(native, /issues 9 --fields index,labels --output json --repo owner\/project/);
+  assert.match(native, /issues 9 --fields index,url,labels --output json --repo owner\/project/);
   assert.match(native, /issues edit 9 --remove-labels target --repo owner\/project/);
 });
 
@@ -1207,7 +1348,7 @@ test("rejects ambiguous label names before any issue-label write for both provid
     }],
     ["forgejo", ["--provider", "forgejo"], {
       git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
-      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"duplicate"},{"id":18,"name":"duplicate"}]'; elif [ "$1 $2" = "issues edit" ]; then exit 90; else exit 99; fi`,
+      tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"id":17,"name":"duplicate"},{"id":18,"name":"duplicate"}]'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 404 Not Found\\n' >&2; elif [ "$1 $2" = "issues edit" ]; then exit 90; else exit 99; fi`,
     }],
   ]) {
     const directory = await fixture(t, scripts);
@@ -1388,11 +1529,11 @@ test("permits body-only edits without label arguments for both providers", async
   for (const [provider, scripts, args, expected] of [
     ["github", {
       git: 'printf "%s\\n" "git@github.com:owner/project.git"',
-      gh: 'test "$1 $2 $3 $4" = "issue edit 7 --body-file" && test -f "$5" && printf "ok\\n"',
+      gh: 'if [ "$1 $2" = "issue edit" ]; then test -f "$5" && printf "ok\\n"; elif [ "$1 $2" = "issue view" ]; then printf \'{"number":7,"labels":[]}\\n\'; else exit 99; fi',
     }, ["issue", "edit", "7"], "github"],
     ["forgejo", {
       git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
-      tea: 'if [ "$1" = "logins" ]; then printf "[{\\"url\\":\\"https://forge.example\\"}]\\n"; elif [ "$1 $2 $3" = "issues edit 9" ] && [ "$4" = "--description" ] && [ "$5" = "Updated body" ]; then printf "ok\\n"; else exit 99; fi',
+      tea: 'if [ "$1" = "logins" ]; then printf "[{\\"url\\":\\"https://forge.example\\"}]\\n"; elif [ "$1 $2 $3" = "issues edit 9" ] && [ "$4" = "--description" ] && [ "$5" = "Updated body" ]; then printf "ok\\n"; elif [ "$1 $2" = "issues 9" ]; then printf \'[{"index":9,"labels":[]}]\\n\'; else exit 99; fi',
     }, ["issue", "edit", "9"], "forgejo"],
   ]) {
     const directory = await fixture(t, scripts);
@@ -1432,7 +1573,7 @@ else exit 99; fi`,
 test("strips terminal hyperlink controls from created URLs", async (t) => {
   const directory = await fixture(t, {
     git: 'printf "%s\\n" "git@github.com:owner/project.git"',
-    gh: `printf '\\033]8;;https://github.com/owner/project/issues/12\\007https://github.com/owner/project/issues/12\\033]8;;\\007\\n'`,
+    gh: `if [ "$1 $2" = "issue create" ]; then printf '\\033]8;;https://github.com/owner/project/issues/12\\007https://github.com/owner/project/issues/12\\033]8;;\\007\\n'; elif [ "$1 $2" = "issue view" ]; then printf '%s\\n' '{"number":12,"url":"https://github.com/owner/project/issues/12","labels":[]}'; else exit 99; fi`,
   });
   const bodyFile = path.join(directory, "body.md");
   await writeFile(bodyFile, "Body");

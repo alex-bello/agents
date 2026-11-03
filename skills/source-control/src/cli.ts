@@ -22,9 +22,8 @@ const LABEL_PAGE_SIZE = 100;
 const MAX_LABEL_PAGES = 100;
 // Minimum native tool versions. Hosts install these independently (for example
 // through Homebrew) and drift, so sc verifies them before its first native call.
-// tea 0.15.0: `tea labels list` also returns the org-level labels a repository
-// inherits. tea 0.14.1 returns only the repository's own labels, so callers see
-// labels such as status/committed as missing even though they exist.
+// Organization labels use Tea's internal API command because repository label
+// listing does not include labels that can also be assigned to issues.
 const MIN_TEA_VERSION = "0.15.0";
 // gh 2.57.0: `gh auth status --active` was added in 2.57.0 (absent in 2.56.0).
 // It is the newest feature sc depends on; `gh pr checks --json` with the
@@ -341,7 +340,7 @@ function findForgejoRepository(owner: string, name: string, isPrivate: boolean, 
 function listForgejoRepository(owner: string, name: string, operation: string): JsonRecord | null {
   for (let page = 1; page <= MAX_REPO_SEARCH_PAGES; page += 1) {
     const output = run("tea", ["repos", "list", "--owner", owner, "--limit", String(REPO_SEARCH_PAGE_SIZE),
-      "--page", String(page), "--fields", "description,name,owner,url,permission,type", "--output", "json"]).stdout;
+      "--page", String(page), "--fields", "description,name,owner,url,permission,type,default_branch", "--output", "json"]).stdout;
     const data = parseJsonRecords(output, operation);
     const item = data.find((candidate) => candidate.name === name && scalar(candidate.owner) === owner);
     if (item) return item;
@@ -434,6 +433,58 @@ function normalizeIssueLabelRefs(value: unknown, provider: Provider, number: str
   });
 }
 
+function issueUrl(value: unknown, repository: string, number: string, expectedHost = ""): string | null {
+  if (typeof value !== "string") return null;
+  let source: URL;
+  try {
+    source = new URL(value);
+  } catch {
+    return null;
+  }
+  const parts = source.pathname.split("/").filter(Boolean);
+  const repositoryParts = repository.split("/");
+  if (!["http:", "https:"].includes(source.protocol)
+    || source.username || source.password || source.search || source.hash
+    || expectedHost && source.hostname.toLowerCase() !== expectedHost.toLowerCase()
+    || parts.length !== repositoryParts.length + 2
+    || parts.slice(0, repositoryParts.length).join("/") !== repository
+    || parts[repositoryParts.length] !== "issues"
+    || parts[repositoryParts.length + 1] !== number) return null;
+  const canonical = `https://${source.host}/${repository}/issues/${number}`;
+  return source.href === canonical ? canonical : null;
+}
+
+function labelByName(items: JsonRecord[], name: string, repo: string): JsonRecord {
+  const matches = items.filter((item) => item.name === name);
+  if (matches.length === 0) fail(EXIT.missing, `label "${name}" is not available in repository "${repo}"; check the label name and repository`);
+  if (matches.length > 1) fail(EXIT.usage, `label name "${name}" is ambiguous in repository "${repo}"; use a unique label name`);
+  const label = matches[0];
+  const id = String(label.id ?? label.index ?? "");
+  if (!id || typeof label.name !== "string" || !label.name) {
+    fail(EXIT.normalize, `could not resolve label "${name}" in repository "${repo}": label inventory has a missing ID or name`);
+  }
+  return { ...label, id };
+}
+
+function verifyIssueLabels(provider: Provider, number: string, repo: string, before: JsonRecord[], addNames: string[], removeNames: string[], expectedHost = ""): JsonRecord {
+  const afterInventory = listIssueAssignableLabels(provider, repo);
+  const additions = addNames.map((name) => labelByName(afterInventory, name, repo));
+  const removals = removeNames.map((name) => labelByName(afterInventory, name, repo));
+  const after = readIssue(provider, number, repo, expectedHost);
+  const expected = new Map(before.map((item) => [String(item.id), String(item.name)]));
+  for (const label of removals) expected.delete(String(label.id));
+  for (const label of additions) expected.set(String(label.id), String(label.name));
+  const observed = new Map(after.labels.map((item) => [String(item.id), String(item.name)]));
+  const expectedEntries = [...expected].sort(([left], [right]) => left.localeCompare(right));
+  const observedEntries = [...observed].sort(([left], [right]) => left.localeCompare(right));
+  const hasRequestedLabels = addNames.every((name) => after.labels.some((item) => item.name === name))
+    && removeNames.every((name) => after.labels.every((item) => item.name !== name));
+  if (!hasRequestedLabels || JSON.stringify(expectedEntries) !== JSON.stringify(observedEntries)) {
+    fail(EXIT.normalize, `could not verify issue ${number} label changes in repository "${repo}": requested additions [${addNames.join(", ")}], removals [${removeNames.join(", ")}]; observed labels [${after.labels.map((item) => item.name).join(", ")}]; the mutation may already have occurred`);
+  }
+  return after;
+}
+
 function requireRepository(repo: string | null): string {
   if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) fail(EXIT.detection, "repository could not be determined; pass --repo OWNER/NAME");
   return repo;
@@ -448,15 +499,37 @@ function listAllLabels(provider: Provider, repo: string): JsonRecord[] {
   if (provider === "github") {
     const data = parseJsonRecords(run("gh", ["label", "list", "--limit", "1000", "--json", "id,name,color,description", ...scoped]).stdout, "label resolution");
     if (data.length >= 1000) fail(EXIT.normalize, `could not verify complete label set for repository ${repo}; GitHub label listing reached its 1000-item limit`);
-    return data;
+    return validateLabelInventory(data, repo, provider);
   }
   const labels = [];
   for (let page = 1; page <= MAX_LABEL_PAGES; page += 1) {
     const items = listForgejoLabels(scoped, LABEL_PAGE_SIZE, page, "label resolution");
-    labels.push(...items);
+    labels.push(...validateLabelInventory(items, repo, provider));
     if (items.length < LABEL_PAGE_SIZE) return labels;
   }
   fail(EXIT.normalize, `could not verify complete label set for repository ${repo}; Forgejo label listing exceeded ${MAX_LABEL_PAGES} pages`);
+}
+
+function listIssueAssignableLabels(provider: Provider, repo: string): JsonRecord[] {
+  const labels = listAllLabels(provider, repo);
+  return provider === "forgejo" ? [...labels, ...listForgejoOrgLabels(repo, LABEL_PAGE_SIZE, "issue label resolution", true)] : labels;
+}
+
+function validateLabelInventory(items: JsonRecord[], repo: string, provider: Provider): JsonRecord[] {
+  const ids = new Set<string>();
+  return items.map((item, index) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)
+      || typeof item.name !== "string" || !item.name
+      || item.id === undefined && item.index === undefined
+      || item.id === null && item.index === null) {
+      fail(EXIT.normalize, `could not normalize label inventory for repository "${repo}": label ${index + 1} is malformed`);
+    }
+    const id = String(item.id ?? item.index);
+    validateLabelId(provider, id);
+    if (ids.has(id)) fail(EXIT.normalize, `could not normalize label inventory for repository "${repo}": label IDs are duplicated`);
+    ids.add(id);
+    return item;
+  });
 }
 
 function findLabelById(items: JsonRecord[], id: string, repo: string): JsonRecord {
@@ -484,11 +557,8 @@ function requireUniqueLabelName(items: JsonRecord[], label: JsonRecord, repo: st
   return name;
 }
 
-function resolveUniqueNames(items: JsonRecord[], names: string[], repo: string): void {
-  for (const name of names) {
-    const matches = items.filter((item) => item.name === name);
-    if (matches.length > 1) fail(EXIT.usage, `label name "${name}" is ambiguous in repository "${repo}"; use a unique label name`);
-  }
+function resolveUniqueNames(items: JsonRecord[], names: string[], repo: string): JsonRecord[] {
+  return names.map((name) => labelByName(items, name, repo));
 }
 
 function validateLabelId(provider: Provider, id: string): void {
@@ -496,9 +566,9 @@ function validateLabelId(provider: Provider, id: string): void {
   if (!valid) fail(EXIT.usage, `malformed ${provider} label ID "${id}"`);
 }
 
-function readIssue(provider: Provider, number: string, repo: string): JsonRecord & { labels: JsonRecord[] } {
+function readIssue(provider: Provider, number: string, repo: string, expectedHost = ""): JsonRecord & { labels: JsonRecord[]; url: string | null } {
   const scoped = mutationRepoArgs(repo);
-  const normalize = (value: unknown): JsonRecord & { labels: JsonRecord[] } => {
+  const normalize = (value: unknown): JsonRecord & { labels: JsonRecord[]; url: string | null } => {
     if (!isJsonRecord(value)) {
       fail(EXIT.normalize, `could not verify issue ${number} in repository "${repo}": provider returned a missing, malformed, or mismatched issue record`);
     }
@@ -506,13 +576,16 @@ function readIssue(provider: Provider, number: string, repo: string): JsonRecord
     if (String(issueNumber ?? "") !== number) {
       fail(EXIT.normalize, `could not verify issue ${number} in repository "${repo}": provider returned a missing, malformed, or mismatched issue record`);
     }
-    return { labels: normalizeIssueLabelRefs(value.labels, provider, number, repo) };
+    return {
+      labels: normalizeIssueLabelRefs(value.labels, provider, number, repo),
+      url: issueUrl(value.url ?? value.html_url, repo, number, expectedHost),
+    };
   };
   if (provider === "github") {
-    const item = parseJsonRecord(run("gh", ["issue", "view", number, "--json", "number,labels", ...scoped]).stdout, "issue label verification");
+    const item = parseJsonRecord(run("gh", ["issue", "view", number, "--json", "number,url,labels", ...scoped]).stdout, "issue label verification");
     return normalize(item);
   }
-  const data = parseJson(run("tea", ["issues", number, "--fields", "index,labels", "--output", "json", ...scoped]).stdout, "issue label verification");
+  const data = parseJson(run("tea", ["issues", number, "--fields", "index,url,labels", "--output", "json", ...scoped]).stdout, "issue label verification");
   if (Array.isArray(data) && data.length !== 1) {
     fail(EXIT.normalize, `could not verify issue ${number} in repository "${repo}": expected exactly one issue record`);
   }
@@ -664,17 +737,23 @@ function listForgejoLabels(scoped: string[], limit: number, page = 1, operation 
 
 // Tea has no native organization-label listing, so this is the wrapper's only use of `tea api`.
 // `tea api` exits 0 on HTTP errors; `--include` writes the status line to stderr so it can be checked.
-function listForgejoOrgLabels(repo: string, limit: number, operation = "label.list"): JsonRecord[] {
+function listForgejoOrgLabels(repo: string, limit: number, operation = "label.list", allPages = false): JsonRecord[] {
   const owner = repo.split("/")[0];
-  const endpoint = `/orgs/${encodeURIComponent(owner)}/labels?limit=${limit}&page=1`;
-  const result = run("tea", ["api", "--include", "--repo", repo, endpoint]);
-  const status = Number(result.stderr.match(/^HTTP\/[\d.]+\s+(\d{3})/m)?.[1]);
-  if (!Number.isInteger(status)) fail(EXIT.normalize, `could not normalize ${operation} output: tea api did not report an HTTP status for organization "${owner}"`);
-  if (status === 404) return [];
-  if (status < 200 || status >= 300) fail(EXIT.native, `tea api returned HTTP ${status} for organization "${owner}" labels`);
-  const data = parseJson(result.stdout, operation);
-  if (!Array.isArray(data)) fail(EXIT.normalize, `could not normalize ${operation} output: expected a JSON array`);
-  return data;
+  const labels: JsonRecord[] = [];
+  const maxPages = allPages ? MAX_LABEL_PAGES : 1;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const endpoint = `/orgs/${encodeURIComponent(owner)}/labels?limit=${limit}&page=${page}`;
+    const result = run("tea", ["api", "--include", "--repo", repo, endpoint]);
+    const status = Number(result.stderr.match(/^HTTP\/[\d.]+\s+(\d{3})/m)?.[1]);
+    if (!Number.isInteger(status)) fail(EXIT.normalize, `could not normalize ${operation} output: tea api did not report an HTTP status for organization "${owner}"`);
+    if (status === 404 && page === 1) return labels;
+    if (status < 200 || status >= 300) fail(EXIT.native, `tea api returned HTTP ${status} for organization "${owner}" labels`);
+    const data = parseJsonRecords(result.stdout, operation);
+    labels.push(...validateLabelInventory(data, repo, "forgejo"));
+    if (!allPages || data.length < limit) return labels;
+  }
+  if (allPages) fail(EXIT.normalize, `could not verify complete organization label set for repository ${repo}; Forgejo listing exceeded ${maxPages} pages`);
+  return labels;
 }
 
 function parseLabelScope(args: string[]): "repo" | "org" | "all" {
@@ -797,6 +876,27 @@ function forgejoIssueIdentity(value: string, repository: string | null, context:
   return { number, url };
 }
 
+function githubIssueIdentity(output: string, repository: string | null, expectedHost = ""): { number: number; url: string } {
+  if (!repository || repository.split("/").length !== 2) {
+    fail(EXIT.normalize, "could not normalize GitHub issue creation output: repository is unavailable or malformed");
+  }
+  const urls = extractOutputUrls(output);
+  const candidates = urls.map((value) => {
+    let source: URL;
+    try { source = new URL(value); } catch { return null; }
+    const parts = source.pathname.split("/").filter(Boolean);
+    const numberText = parts.at(-1) ?? "";
+    const number = Number(numberText);
+    const url = issueUrl(value, repository, numberText, expectedHost);
+    return url && Number.isSafeInteger(number) && number > 0 ? { number, url } : null;
+  }).filter((value): value is { number: number; url: string } => value !== null);
+  const unique = [...new Map(candidates.map((candidate) => [candidate.url, candidate])).values()];
+  if (unique.length !== 1) {
+    fail(EXIT.normalize, `could not normalize GitHub issue creation output: expected one canonical issue URL for repository ${repository}, found ${unique.length}`);
+  }
+  return unique[0];
+}
+
 function forgejoCreatedIssueCandidate(output: string, repository: string | null): { number: number; url: string } {
   const lines = plainTerminalText(output).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length === 0) {
@@ -819,9 +919,10 @@ function forgejoCreatedIssueCandidate(output: string, repository: string | null)
   return forgejoIssueIdentity(urls[0], repository, "Forgejo issue creation output");
 }
 
-function normalizeForgejoCreatedIssue(output: string, repository: string | null, title: string, scoped: string[]): JsonRecord {
-  const candidate = forgejoCreatedIssueCandidate(output, repository);
-  const verification = parseJson(run("tea", ["issues", String(candidate.number), "--fields", "index,title,url", "--output", "json", ...scoped]).stdout, "issue.create verification");
+function normalizeForgejoCreatedIssue(output: string, repository: string | null, title: string, requestedLabels: string[], scoped: string[]): JsonRecord {
+  const targetRepo = requireRepository(repository);
+  const candidate = forgejoCreatedIssueCandidate(output, targetRepo);
+  const verification = parseJson(run("tea", ["issues", String(candidate.number), "--fields", "index,title,url,labels", "--output", "json", ...scoped]).stdout, "issue.create verification");
   const items = Array.isArray(verification)
     ? requireJsonRecords(verification, "issue.create verification")
     : [requireJsonRecord(verification, "issue.create verification")];
@@ -844,11 +945,16 @@ function normalizeForgejoCreatedIssue(output: string, repository: string | null,
   if (verified.number !== candidate.number || verified.url !== candidate.url) {
     fail(EXIT.normalize, "could not verify Forgejo issue creation: structured issue URL does not match creation output");
   }
+  const verifiedLabels = normalizeIssueLabelRefs(item.labels, "forgejo", String(candidate.number), targetRepo);
+  const missing = requestedLabels.filter((name) => !verifiedLabels.some((label) => label.name === name));
+  if (missing.length) {
+    fail(EXIT.normalize, `could not verify Forgejo issue creation labels in repository "${targetRepo}": requested [${requestedLabels.join(", ")}], observed [${verifiedLabels.map((label) => label.name).join(", ")}]; missing [${missing.join(", ")}]`);
+  }
 
   return {
     provider: "forgejo",
     operation: "issue.create",
-    repository,
+    repository: targetRepo,
     number: verified.number,
     success: true,
     url: verified.url,
@@ -1017,10 +1123,23 @@ function github(operation: string, args: string[], options: GlobalOptions): void
     const title = requireValue(parsed.title, "--title");
     const bodyFile = requireValue(parsed["body-file"], "--body-file");
     requireFile(bodyFile, "--body-file");
+    if (parsed.label.length) {
+      const targetRepo = requireRepository(repo);
+      resolveUniqueNames(listIssueAssignableLabels("github", targetRepo), parsed.label, targetRepo);
+      if (!options.repo) scoped.push(...mutationRepoArgs(targetRepo));
+    }
     const native = ["issue", "create", "--title", title, "--body-file", bodyFile, ...scoped];
     for (const label of parsed.label) native.push("--label", label);
     const result = run("gh", native);
-    emit({ provider: "github", operation, repository: repo, success: true, url: urlFromOutput(result.stdout) });
+    const targetRepo = requireRepository(repo);
+    const expectedHost = hostFromRemote(remoteUrl(options.remote));
+    const created = githubIssueIdentity(result.stdout, targetRepo, expectedHost);
+    const verified = readIssue("github", String(created.number), targetRepo, expectedHost);
+    const missing = parsed.label.filter((name) => !verified.labels.some((label) => label.name === name));
+    if (missing.length) {
+      fail(EXIT.normalize, `could not verify GitHub issue creation labels in repository "${targetRepo}": requested [${parsed.label.join(", ")}], observed [${verified.labels.map((label) => label.name).join(", ")}]; missing [${missing.join(", ")}]`);
+    }
+    emit({ provider: "github", operation, repository: targetRepo, number: created.number, success: true, url: verified.url ?? created.url });
     return;
   }
   if (operation === "issue.edit") {
@@ -1036,14 +1155,20 @@ function github(operation: string, args: string[], options: GlobalOptions): void
     if (!parsed["body-file"] && !parsed["add-label"].length && !parsed["remove-label"].length) {
       fail(EXIT.usage, "issue edit requires --body-file, --add-label, or --remove-label");
     }
+    let before: JsonRecord[] | null = null;
     if (parsed["add-label"].length || parsed["remove-label"].length) {
       const targetRepo = requireRepository(repo);
-      resolveUniqueNames(listAllLabels("github", targetRepo), [...parsed["add-label"], ...parsed["remove-label"]], targetRepo);
-      resolveUniqueNames(listAllLabels("github", targetRepo), [...parsed["add-label"], ...parsed["remove-label"]], targetRepo);
+      const inventory = listIssueAssignableLabels("github", targetRepo);
+      resolveUniqueNames(inventory, [...parsed["add-label"], ...parsed["remove-label"]], targetRepo);
+      before = readIssue("github", number, targetRepo, hostFromRemote(remoteUrl(options.remote))).labels;
       if (!options.repo) native.push(...mutationRepoArgs(targetRepo));
     }
-    const result = run("gh", native);
-    emit({ provider: "github", operation, repository: repo, number: Number(number), success: true, url: urlFromOutput(result.stdout) });
+    run("gh", native);
+    const targetRepo = requireRepository(repo);
+    const after = before
+      ? verifyIssueLabels("github", number, targetRepo, before, parsed["add-label"], parsed["remove-label"], hostFromRemote(remoteUrl(options.remote)))
+      : readIssue("github", number, targetRepo, hostFromRemote(remoteUrl(options.remote)));
+    emit({ provider: "github", operation, repository: targetRepo, number: Number(number), success: true, url: after.url });
     return;
   }
   if (operation === "issue.remove-label") {
@@ -1056,7 +1181,8 @@ function github(operation: string, args: string[], options: GlobalOptions): void
     const allLabels = listAllLabels("github", targetRepo);
     const label = findLabelById(allLabels, id, targetRepo);
     const name = requireUniqueLabelName(allLabels, label, targetRepo);
-    const before = readIssue("github", number, targetRepo).labels;
+    const expectedHost = hostFromRemote(remoteUrl(options.remote));
+    const before = readIssue("github", number, targetRepo, expectedHost).labels;
     if (!before.some((item) => String(item.id) === id)) fail(EXIT.missing, `label ID "${id}" is not attached to issue ${number} in repository "${targetRepo}"`);
     const current = listAllLabels("github", targetRepo);
     const currentLabel = findLabelById(current, id, targetRepo);
@@ -1068,7 +1194,7 @@ function github(operation: string, args: string[], options: GlobalOptions): void
     if (requireUniqueLabelName(afterLabels, afterTarget, targetRepo) !== name) {
       fail(EXIT.normalize, `label ID "${id}" no longer uniquely maps to name "${name}" after issue removal in repository "${targetRepo}"`);
     }
-    const after = readIssue("github", number, targetRepo).labels;
+    const after = readIssue("github", number, targetRepo, expectedHost).labels;
     const beforeIds = before.map((item) => String(item.id ?? ""));
     const afterIds = after.map((item) => String(item.id ?? ""));
     const expected = beforeIds.filter((item) => item !== id).sort();
@@ -1299,10 +1425,15 @@ function forgejo(operation: string, args: string[], options: GlobalOptions): voi
     const parsed = parseOptions(args, { title: "value", "body-file": "value", label: "many" });
     requireValue(parsed.title, "--title");
     const body = requireFile(parsed["body-file"], "--body-file");
+    if (parsed.label.length) {
+      const targetRepo = requireRepository(repo);
+      resolveUniqueNames(listIssueAssignableLabels("forgejo", targetRepo), parsed.label, targetRepo);
+      if (!options.repo) scoped.push(...mutationRepoArgs(targetRepo));
+    }
     const native = ["issues", "create", "--title", parsed.title, "--description", body, ...scoped];
     if (parsed.label.length) native.push("--labels", parsed.label.join(","));
     const result = run("tea", native);
-    emit(normalizeForgejoCreatedIssue(result.stdout, repo, parsed.title, scoped));
+    emit(normalizeForgejoCreatedIssue(result.stdout, requireRepository(repo), parsed.title, parsed.label, scoped));
     return;
   }
   if (operation === "issue.edit") {
@@ -1318,14 +1449,20 @@ function forgejo(operation: string, args: string[], options: GlobalOptions): voi
     if (!parsed["body-file"] && !parsed["add-label"].length && !parsed["remove-label"].length) {
       fail(EXIT.usage, "issue edit requires --body-file, --add-label, or --remove-label");
     }
+    let before: JsonRecord[] | null = null;
     if (parsed["add-label"].length || parsed["remove-label"].length) {
       const targetRepo = requireRepository(repo);
-      resolveUniqueNames(listAllLabels("forgejo", targetRepo), [...parsed["add-label"], ...parsed["remove-label"]], targetRepo);
-      resolveUniqueNames(listAllLabels("forgejo", targetRepo), [...parsed["add-label"], ...parsed["remove-label"]], targetRepo);
+      const inventory = listIssueAssignableLabels("forgejo", targetRepo);
+      resolveUniqueNames(inventory, [...parsed["add-label"], ...parsed["remove-label"]], targetRepo);
+      before = readIssue("forgejo", number, targetRepo, hostFromRemote(remoteUrl(options.remote))).labels;
       if (!options.repo) native.push(...mutationRepoArgs(targetRepo));
     }
-    const result = run("tea", native);
-    emit({ provider: "forgejo", operation, repository: repo, number: Number(number), success: true, url: urlFromOutput(result.stdout) });
+    run("tea", native);
+    const targetRepo = requireRepository(repo);
+    const after = before
+      ? verifyIssueLabels("forgejo", number, targetRepo, before, parsed["add-label"], parsed["remove-label"], hostFromRemote(remoteUrl(options.remote)))
+      : readIssue("forgejo", number, targetRepo, hostFromRemote(remoteUrl(options.remote)));
+    emit({ provider: "forgejo", operation, repository: targetRepo, number: Number(number), success: true, url: after.url });
     return;
   }
   if (operation === "issue.remove-label") {
@@ -1338,7 +1475,8 @@ function forgejo(operation: string, args: string[], options: GlobalOptions): voi
     const allLabels = listAllLabels("forgejo", targetRepo);
     const label = findLabelById(allLabels, id, targetRepo);
     const name = requireUniqueLabelName(allLabels, label, targetRepo);
-    const before = readIssue("forgejo", number, targetRepo).labels;
+    const expectedHost = hostFromRemote(remoteUrl(options.remote));
+    const before = readIssue("forgejo", number, targetRepo, expectedHost).labels;
     if (!before.some((item) => String(item.id) === id)) fail(EXIT.missing, `label ID "${id}" is not attached to issue ${number} in repository "${targetRepo}"`);
     const current = listAllLabels("forgejo", targetRepo);
     const currentLabel = findLabelById(current, id, targetRepo);
@@ -1350,7 +1488,7 @@ function forgejo(operation: string, args: string[], options: GlobalOptions): voi
     if (requireUniqueLabelName(afterLabels, afterTarget, targetRepo) !== name) {
       fail(EXIT.normalize, `label ID "${id}" no longer uniquely maps to name "${name}" after issue removal in repository "${targetRepo}"`);
     }
-    const after = readIssue("forgejo", number, targetRepo).labels;
+    const after = readIssue("forgejo", number, targetRepo, expectedHost).labels;
     const beforeIds = before.map((item) => String(item.id ?? ""));
     const afterIds = after.map((item) => String(item.id ?? ""));
     const expected = beforeIds.filter((item) => item !== id).sort();

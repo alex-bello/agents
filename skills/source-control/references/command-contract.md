@@ -109,9 +109,19 @@ with a follow-up read and reports success only when the selected ID is absent
 and, for issue detachment, all other label IDs remain attached. GitHub label
 resolution uses a 1000-item listing limit; reaching that limit is treated as
 inconclusive. Forgejo resolution traverses all pages and fails if the page cap
-is reached. IDs must use the provider's native format (Forgejo positive integer,
-GitHub `LA_` identifier). Name-based `issue edit` label mutations preflight
-duplicate names and fail before writing when a name maps to multiple labels.
+is reached. Issue create and edit resolve against the complete issue-assignable
+label inventory: repository labels plus Forgejo organization labels from
+`/orgs/{owner}/labels`. Organization-label reads use Tea's internal
+`api --include` command, treat a 404 as a user-owned repository with no
+organization labels, and fail closed on missing status, malformed data, other
+HTTP errors, or a page cap. IDs must use the provider's native format (Forgejo
+positive integer, GitHub `LA_` identifier). Requested names must each resolve
+exactly once; missing or duplicate names fail before issue mutation. Issue
+creation verifies requested labels with a structured read-back. Label edits
+read the issue before and after mutation and report success only when requested
+additions are present and removals absent. Failed verification identifies
+expected and observed labels and notes that the provider mutation may already
+have occurred.
 
 Create, edit, close, comment, and draft-promotion commands are externally visible writes. Checkout
 changes the local worktree. Use them only when the user's request authorizes the
@@ -222,17 +232,15 @@ it. Other Tea failures are returned normally. Draft status then normalizes to
 `null`, while any other fields returned by Tea are retained.
 
 Forgejo `repo.view` uses `tea repos list` with owner-scoped pagination to find
-the exact repository. Tea 0.15.1's supported repository fields do not include
-`private` or a default branch. The wrapper checks the exact repository against
+the exact repository and request `default_branch`. Tea 0.15.1's supported
+repository fields do not include `private`. The wrapper checks the exact repository against
 `tea repos search --private true` and `--private false`; visibility is
 `"private"` or `"public"` only when exactly one filtered search returns it.
 If neither or both searches return the exact repository and the list result has
 no boolean `private` field, `visibility` is `null`. `defaultBranch` is `null`
 when Tea does not return `default_branch` or `defaultBranch`. The direct
-`tea repos OWNER/NAME --output json` detail command was verified to print a
-human-readable view, not structured JSON. Tea 0.15.1 was checked on
-2026-09-28; it has no structured repository command that reports the default
-branch.
+`tea repos OWNER/NAME --output json` detail command prints a human-readable
+view, not structured JSON.
 
 Forgejo `repo.view` therefore returns `visibility` as a string or `null`, and
 `defaultBranch` as a string or `null`. The list command only covers
@@ -243,14 +251,18 @@ is reported as not found after the supported listing pages are exhausted.
 `authenticated`. Edit and comment operations contain `success` and, when the
 native CLI returns one, `url`. Issue close contains `number` and `success`.
 
-Forgejo `issue.create` guarantees `number`, `success: true`, and the canonical
-Forgejo `url`. Tea does not expose structured output for issue creation, so the
-wrapper accepts only the final output line as the created URL, validates that
-it identifies an issue in the target repository, and verifies its number,
-title, and URL with a structured issue read before reporting success. Missing,
-malformed, ambiguous, or mismatched output exits with code `8`. GitHub
-`issue.create` preserves the v1 behavior of returning `success` and the native
-URL when available; its issue number is not guaranteed.
+Issue edit returns the URL from the structured post-edit issue read when it
+identifies the requested repository and issue number; otherwise `url` is
+`null`. URLs in free-form provider output are ignored. Forgejo `issue.create`
+guarantees `number`, `success: true`, and the canonical Forgejo `url`. Tea does
+not expose structured output for issue creation, so the wrapper accepts only
+the final output line as the created URL, validates that it identifies an
+issue in the target repository, and verifies its number, title, URL, and
+requested labels with a structured issue read before reporting success.
+GitHub `issue.create` validates the canonical URL printed by `gh`, reads the
+created issue back, verifies requested labels, and returns its issue number.
+Missing, malformed, ambiguous, or mismatched output or label state exits with
+code `8`.
 
 `pr.create` returns the requested title, base, head, `state: "open"`, PR number,
 and canonical `/pulls/<number>` URL. When native provider output is structured,
