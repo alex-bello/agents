@@ -1212,6 +1212,67 @@ else exit 99; fi`,
   });
 });
 
+// tea 0.15.1: `labels list` includes inherited organization labels ("level":
+// "Organization", string "index" IDs), and issue records carry labels without IDs.
+const tea0151Labels = '[{"index":"17","name":"ready","level":"Repository"},{"index":"18","name":"blocked","level":"Repository"},{"index":"20","name":"status/committed","level":"Organization"}]';
+const tea0151OrgLabels = '[{"id":20,"name":"status/committed"}]';
+
+test("edits Forgejo labels when tea omits label IDs and lists organization labels as repository labels", async (t) => {
+  const callsFile = path.join(tmpdir(), `source-control-tea-0151-edit-${process.pid}`);
+  t.after(() => rm(callsFile, { force: true }));
+  const directory = await fixture(t, {
+    git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+    tea: `
+if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]';
+elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '${tea0151Labels}';
+elif [ "$1" = "api" ]; then printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' '${tea0151OrgLabels}';
+elif [ "$1 $2" = "issues 9" ]; then if [ -f "${callsFile}" ]; then printf '%s\\n' '{"id":1589,"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[{"name":"ready","color":"5319e7"},{"name":"status/committed","color":"1d4ed8"}]}'; else printf '%s\\n' '{"id":1589,"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[{"name":"blocked","color":"7c3aed"}]}'; fi
+elif [ "$*" = "issues edit 9 --add-labels ready,status/committed --remove-labels blocked --repo owner/project" ]; then
+  touch "${callsFile}"
+  printf '%s\\n' 'https://forge.example/owner/project/issues/9'
+else exit 99; fi`,
+  });
+  const result = invoke(directory, ["issue", "edit", "9", "--add-label", "ready", "--add-label", "status/committed", "--remove-label", "blocked"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    provider: "forgejo", operation: "issue.edit", repository: "owner/project", number: 9,
+    success: true, url: "https://forge.example/owner/project/issues/9",
+  });
+
+  const listing = invoke(directory, ["label", "list"]);
+  assert.equal(listing.status, 0, listing.stderr);
+  assert.deepEqual(JSON.parse(listing.stdout).items.map((item) => [String(item.id), item.name, item.scope]), [
+    ["17", "ready", "repository"],
+    ["18", "blocked", "repository"],
+    ["20", "status/committed", "organization"],
+  ]);
+});
+
+test("verifies Forgejo issue creation labels when tea omits label IDs", async (t) => {
+  const directory = await fixture(t, {
+    git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+    tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '${tea0151Labels}'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' '${tea0151OrgLabels}'; elif [ "$1 $2" = "issues create" ]; then printf '%s\\n' 'https://forge.example/owner/project/issues/23'; elif [ "$1 $2" = "issues 23" ]; then printf '%s\\n' '{"id":1600,"index":23,"title":"Example","url":"https://forge.example/owner/project/issues/23","labels":[{"name":"ready"},{"name":"status/committed"}]}'; else exit 99; fi`,
+  });
+  const bodyFile = path.join(directory, "body.md");
+  await writeFile(bodyFile, "Body");
+  const result = invoke(directory, ["issue", "create", "--title", "Example", "--body-file", bodyFile, "--label", "ready", "--label", "status/committed"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).number, 23);
+});
+
+test("fails closed before editing when an ID-less Forgejo issue label name matches two labels", async (t) => {
+  const writes = path.join(tmpdir(), `source-control-tea-0151-ambiguous-${process.pid}`);
+  t.after(() => rm(writes, { force: true }));
+  const directory = await fixture(t, {
+    git: 'printf "%s\\n" "ssh://git@forge.example/owner/project.git"',
+    tea: `if [ "$1" = "logins" ]; then printf '%s\\n' '[{"url":"https://forge.example"}]'; elif [ "$1 $2" = "labels list" ]; then printf '%s\\n' '[{"index":"17","name":"same","level":"Repository"},{"index":"19","name":"known","level":"Repository"}]'; elif [ "$1" = "api" ]; then printf 'HTTP/1.1 200 OK\\n' >&2; printf '%s\\n' '[{"id":18,"name":"same"}]'; elif [ "$1 $2" = "issues 9" ]; then printf '%s\\n' '{"index":9,"url":"https://forge.example/owner/project/issues/9","labels":[{"name":"same"}]}'; elif [ "$1 $2" = "issues edit" ]; then touch "${writes}"; exit 90; else exit 99; fi`,
+  });
+  const result = invoke(directory, ["issue", "edit", "9", "--add-label", "known"]);
+  assert.equal(result.status, 8, result.stderr);
+  assert.match(result.stderr, /omitted the ID of label "same", and that name matches 2 labels/);
+  await assert.rejects(readFile(writes));
+});
+
 test("rejects unavailable labels before issue create or combined body and label edits", async (t) => {
   for (const provider of ["github", "forgejo"]) {
     const writes = path.join(tmpdir(), `source-control-${provider}-unknown-label-${process.pid}`);

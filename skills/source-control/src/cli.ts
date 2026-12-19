@@ -437,7 +437,11 @@ function normalizeLabel(item: JsonRecord): JsonRecord {
   };
 }
 
-function normalizeIssueLabelRefs(value: unknown, provider: Provider, number: string, repo: string): JsonRecord[] {
+// resolveId backfills a missing label ID from the label name. tea 0.15.1 returns
+// issue labels as {name, color, description} with no ID; without the backfill
+// every Forgejo label verification fails. It must return the one ID that name
+// has in the issue-assignable inventory, and fail when the name is ambiguous.
+function normalizeIssueLabelRefs(value: unknown, provider: Provider, number: string, repo: string, resolveId?: (name: string) => string): JsonRecord[] {
   if (!Array.isArray(value)) {
     fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": expected a labels array`);
   }
@@ -446,14 +450,54 @@ function normalizeIssueLabelRefs(value: unknown, provider: Provider, number: str
       fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": label ${index + 1} was not an object`);
     }
     const rawId = item.id ?? item.index;
-    const id = rawId === undefined || rawId === null ? "" : String(rawId);
     const name = item.name;
-    if (!id || typeof name !== "string" || !name) {
+    if (typeof name !== "string" || !name) {
+      fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": label ${index + 1} lacked an ID or name`);
+    }
+    let id = rawId === undefined || rawId === null ? "" : String(rawId);
+    if (!id && resolveId) id = resolveId(name);
+    if (!id) {
       fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": label ${index + 1} lacked an ID or name`);
     }
     validateLabelId(provider, id);
     return { id, name };
   });
+}
+
+// Resolves label IDs by name against the issue-assignable inventory, fetched once
+// and only when a provider omits IDs.
+function labelIdResolver(provider: Provider, number: string, repo: string): (name: string) => string {
+  let inventory: JsonRecord[] | null = null;
+  return (name: string): string => {
+    inventory ??= listIssueAssignableLabels(provider, repo);
+    const ids = [...new Set(inventory.filter((item) => item.name === name).map((item) => String(item.id ?? item.index ?? "")))];
+    if (ids.length !== 1 || !ids[0]) {
+      fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": the provider omitted the ID of label "${name}", and that name matches ${ids.length} labels`);
+    }
+    return ids[0];
+  };
+}
+
+// tea 0.15.1 `labels list` already includes the organization labels a repository
+// inherits (with "level": "Organization"), and sc adds the organization listing
+// on top, so the same label appears twice. Keep one entry per ID; the same ID
+// with two names is a malformed inventory.
+function dedupeLabelsById(items: JsonRecord[], repo: string): JsonRecord[] {
+  const byId = new Map<string, JsonRecord>();
+  for (const item of items) {
+    const id = String(item.id ?? item.index ?? "");
+    const seen = byId.get(id);
+    if (!seen) {
+      byId.set(id, item);
+    } else if (seen.name !== item.name) {
+      fail(EXIT.normalize, `could not normalize label inventory for repository "${repo}": label ID "${id}" has two names`);
+    }
+  }
+  return [...byId.values()];
+}
+
+function isOrganizationLevel(item: JsonRecord): boolean {
+  return typeof item.level === "string" && item.level.toLowerCase() === "organization";
 }
 
 function issueUrl(value: unknown, repository: string, number: string, expectedHost = ""): string | null {
@@ -535,7 +579,7 @@ function listAllLabels(provider: Provider, repo: string): JsonRecord[] {
 
 function listIssueAssignableLabels(provider: Provider, repo: string): JsonRecord[] {
   const labels = listAllLabels(provider, repo);
-  return provider === "forgejo" ? [...labels, ...listForgejoOrgLabels(repo, LABEL_PAGE_SIZE, "issue label resolution", true)] : labels;
+  return provider === "forgejo" ? dedupeLabelsById([...labels, ...listForgejoOrgLabels(repo, LABEL_PAGE_SIZE, "issue label resolution", true)], repo) : labels;
 }
 
 function validateLabelInventory(items: JsonRecord[], repo: string, provider: Provider): JsonRecord[] {
@@ -600,7 +644,7 @@ function readIssue(provider: Provider, number: string, repo: string, expectedHos
       fail(EXIT.normalize, `could not verify issue ${number} in repository "${repo}": provider returned a missing, malformed, or mismatched issue record`);
     }
     return {
-      labels: normalizeIssueLabelRefs(value.labels, provider, number, repo),
+      labels: normalizeIssueLabelRefs(value.labels, provider, number, repo, provider === "forgejo" ? labelIdResolver(provider, number, repo) : undefined),
       url: issueUrl(value.url ?? value.html_url, repo, number, expectedHost),
     };
   };
@@ -982,7 +1026,7 @@ function normalizeForgejoCreatedIssue(output: string, repository: string | null,
   if (verified.number !== candidate.number || verified.url !== candidate.url) {
     fail(EXIT.normalize, "could not verify Forgejo issue creation: structured issue URL does not match creation output");
   }
-  const verifiedLabels = normalizeIssueLabelRefs(item.labels, "forgejo", String(candidate.number), targetRepo);
+  const verifiedLabels = normalizeIssueLabelRefs(item.labels, "forgejo", String(candidate.number), targetRepo, labelIdResolver("forgejo", String(candidate.number), targetRepo));
   const missing = requestedLabels.filter((name) => !verifiedLabels.some((label) => label.name === name));
   if (missing.length) {
     fail(EXIT.normalize, `could not verify Forgejo issue creation labels in repository "${targetRepo}": requested [${requestedLabels.join(", ")}], observed [${verifiedLabels.map((label) => label.name).join(", ")}]; missing [${missing.join(", ")}]`);
@@ -1347,7 +1391,9 @@ function forgejo(operation: string, args: string[], options: GlobalOptions): voi
   if (operation === "label.list") {
     const scope = parseLabelScope(args);
     const items = [];
-    if (scope !== "org") items.push(...listForgejoLabels(labelScoped, options.limit, 1, operation).map((item) => scopedLabel(item, "repository")));
+    // Newer tea includes inherited organization labels in the repository listing;
+    // they come from the organization listing below, scoped correctly.
+    if (scope !== "org") items.push(...listForgejoLabels(labelScoped, options.limit, 1, operation).filter((item) => !isOrganizationLevel(item)).map((item) => scopedLabel(item, "repository")));
     if (scope !== "repo") items.push(...listForgejoOrgLabels(requireRepository(repo), options.limit, operation).map((item) => scopedLabel(item, "organization")));
     emit({ provider: "forgejo", operation, repository: repo, scope, items });
     return;

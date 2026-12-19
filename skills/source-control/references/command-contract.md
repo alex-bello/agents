@@ -97,7 +97,10 @@ reads them with `tea api --include --repo OWNER/NAME
 errors, so the wrapper reads the status line: 404 means the owner is a user, not
 an organization, and yields no organization labels; any other non-2xx status
 exits 7, and a missing status line exits 8. GitHub has no organization labels:
-`--scope org` returns an empty list without calling `gh`. Label mutations,
+`--scope org` returns an empty list without calling `gh`. Tea 0.15.1 and later
+also list inherited organization labels (`"level": "Organization"`) in the
+repository listing; the wrapper drops those from the repository scope so each
+label appears once, under `scope: "organization"`. Label mutations,
 including `label delete --id`, still target repository labels only.
 
 `label delete --id LABEL_ID` and `issue remove-label NUMBER --id LABEL_ID`
@@ -111,7 +114,8 @@ resolution uses a 1000-item listing limit; reaching that limit is treated as
 inconclusive. Forgejo resolution traverses all pages and fails if the page cap
 is reached. Issue create and edit resolve against the complete issue-assignable
 label inventory: repository labels plus Forgejo organization labels from
-`/orgs/{owner}/labels`. Organization-label reads use Tea's internal
+`/orgs/{owner}/labels`, with one entry per label ID (the same ID under two
+names fails closed). Organization-label reads use Tea's internal
 `api --include` command, treat a 404 as a user-owned repository with no
 organization labels, and fail closed on missing status, malformed data, other
 HTTP errors, or a page cap. IDs must use the provider's native format (Forgejo
@@ -119,7 +123,10 @@ positive integer, GitHub `LA_` identifier). Requested names must each resolve
 exactly once; missing or duplicate names fail before issue mutation. Issue
 creation verifies requested labels with a structured read-back. Label edits
 read the issue before and after mutation and report success only when requested
-additions are present and removals absent. Failed verification identifies
+additions are present and removals absent. Tea 0.15.1 returns issue labels
+without IDs; the wrapper then resolves each ID by name against the
+issue-assignable inventory and fails closed (exit 8) when a name matches no
+label or more than one. Failed verification identifies
 expected and observed labels and notes that the provider mutation may already
 have occurred.
 

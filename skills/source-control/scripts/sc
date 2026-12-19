@@ -426,7 +426,7 @@ function normalizeLabel(item) {
     description: item.description ?? null
   };
 }
-function normalizeIssueLabelRefs(value, provider, number, repo) {
+function normalizeIssueLabelRefs(value, provider, number, repo, resolveId) {
   if (!Array.isArray(value)) {
     fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": expected a labels array`);
   }
@@ -435,14 +435,46 @@ function normalizeIssueLabelRefs(value, provider, number, repo) {
       fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": label ${index + 1} was not an object`);
     }
     const rawId = item.id ?? item.index;
-    const id = rawId === undefined || rawId === null ? "" : String(rawId);
     const name = item.name;
-    if (!id || typeof name !== "string" || !name) {
+    if (typeof name !== "string" || !name) {
+      fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": label ${index + 1} lacked an ID or name`);
+    }
+    let id = rawId === undefined || rawId === null ? "" : String(rawId);
+    if (!id && resolveId)
+      id = resolveId(name);
+    if (!id) {
       fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": label ${index + 1} lacked an ID or name`);
     }
     validateLabelId(provider, id);
     return { id, name };
   });
+}
+function labelIdResolver(provider, number, repo) {
+  let inventory = null;
+  return (name) => {
+    inventory ??= listIssueAssignableLabels(provider, repo);
+    const ids = [...new Set(inventory.filter((item) => item.name === name).map((item) => String(item.id ?? item.index ?? "")))];
+    if (ids.length !== 1 || !ids[0]) {
+      fail(EXIT.normalize, `could not verify issue ${number} labels in repository "${repo}": the provider omitted the ID of label "${name}", and that name matches ${ids.length} labels`);
+    }
+    return ids[0];
+  };
+}
+function dedupeLabelsById(items, repo) {
+  const byId = new Map;
+  for (const item of items) {
+    const id = String(item.id ?? item.index ?? "");
+    const seen = byId.get(id);
+    if (!seen) {
+      byId.set(id, item);
+    } else if (seen.name !== item.name) {
+      fail(EXIT.normalize, `could not normalize label inventory for repository "${repo}": label ID "${id}" has two names`);
+    }
+  }
+  return [...byId.values()];
+}
+function isOrganizationLevel(item) {
+  return typeof item.level === "string" && item.level.toLowerCase() === "organization";
 }
 function issueUrl(value, repository, number, expectedHost = "") {
   if (typeof value !== "string")
@@ -519,7 +551,7 @@ function listAllLabels(provider, repo) {
 }
 function listIssueAssignableLabels(provider, repo) {
   const labels2 = listAllLabels(provider, repo);
-  return provider === "forgejo" ? [...labels2, ...listForgejoOrgLabels(repo, LABEL_PAGE_SIZE, "issue label resolution", true)] : labels2;
+  return provider === "forgejo" ? dedupeLabelsById([...labels2, ...listForgejoOrgLabels(repo, LABEL_PAGE_SIZE, "issue label resolution", true)], repo) : labels2;
 }
 function validateLabelInventory(items, repo, provider) {
   const ids = new Set;
@@ -579,7 +611,7 @@ function readIssue(provider, number, repo, expectedHost = "") {
       fail(EXIT.normalize, `could not verify issue ${number} in repository "${repo}": provider returned a missing, malformed, or mismatched issue record`);
     }
     return {
-      labels: normalizeIssueLabelRefs(value.labels, provider, number, repo),
+      labels: normalizeIssueLabelRefs(value.labels, provider, number, repo, provider === "forgejo" ? labelIdResolver(provider, number, repo) : undefined),
       url: issueUrl(value.url ?? value.html_url, repo, number, expectedHost)
     };
   };
@@ -922,7 +954,7 @@ function normalizeForgejoCreatedIssue(output, repository2, title, requestedLabel
   if (verified.number !== candidate.number || verified.url !== candidate.url) {
     fail(EXIT.normalize, "could not verify Forgejo issue creation: structured issue URL does not match creation output");
   }
-  const verifiedLabels = normalizeIssueLabelRefs(item.labels, "forgejo", String(candidate.number), targetRepo);
+  const verifiedLabels = normalizeIssueLabelRefs(item.labels, "forgejo", String(candidate.number), targetRepo, labelIdResolver("forgejo", String(candidate.number), targetRepo));
   const missing = requestedLabels.filter((name) => !verifiedLabels.some((label) => label.name === name));
   if (missing.length) {
     fail(EXIT.normalize, `could not verify Forgejo issue creation labels in repository "${targetRepo}": requested [${requestedLabels.join(", ")}], observed [${verifiedLabels.map((label) => label.name).join(", ")}]; missing [${missing.join(", ")}]`);
@@ -1306,7 +1338,7 @@ function forgejo(operation, args, options) {
     const scope = parseLabelScope(args);
     const items = [];
     if (scope !== "org")
-      items.push(...listForgejoLabels(labelScoped, options.limit, 1, operation).map((item) => scopedLabel(item, "repository")));
+      items.push(...listForgejoLabels(labelScoped, options.limit, 1, operation).filter((item) => !isOrganizationLevel(item)).map((item) => scopedLabel(item, "repository")));
     if (scope !== "repo")
       items.push(...listForgejoOrgLabels(requireRepository(repo), options.limit, operation).map((item) => scopedLabel(item, "organization")));
     emit({ provider: "forgejo", operation, repository: repo, scope, items });
